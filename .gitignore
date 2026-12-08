@@ -46,6 +46,9 @@ TokenTrackerBar/*.xcarchive
 
 .claude/
 
+# Generated wiki export (not part of the repo)
+.dsh-wiki/
+
 .mimocode/
 .cline/
 .codebuddy/
@@ -152,3 +155,8 @@ TokenTrackerLinux/packaging/arch/tokentracker-linux/*.log
 .mimosa/
 .v2c/
 out/
+
+# One-off forensic report preview (ZCode 4.2 pruning investigation, 2026-12-08).
+# Self-contained HTML, no build step; untracked for now — commit later if it
+# graduates into docs/.
+/zcode-prune-forensics.html

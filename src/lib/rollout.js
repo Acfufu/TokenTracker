@@ -7386,6 +7386,114 @@ function normalizeQoderNewTokens(usage) {
   return null;
 }
 
+// Pre-P0 transcripts (QODER_EXPOSE_TOKEN_USAGE unset) zero every token field
+// but keep `context_usage_ratio` live: it is that request's input_tokens
+// divided by a per-alias context denominator, exact on every non-zero row
+// observed since the switch was enabled (auto 25 rows, gfmodel 14 rows, both
+// 200000 — 2026-12-05). Rebuilding round(ratio × denominator) restores the
+// prompt side of history; output stays 0 because the ratio carries no
+// completion signal, and the cache split is unrecoverable. Denominators differ
+// per alias (config-service compact caps put qfmodel / qmodel_38max at 600000),
+// so aliases missing from this table keep zero tokens instead of guessing
+// 200000 — calibrate a new alias from the first P0-enabled session that serves
+// it, then add it here. See docs/qoder-token-estimation-options.md.
+// Marker written into backfilled transcript rows by
+// scripts/backfill-qoder-usage.cjs: it wrote round(ratio × denominator) into
+// usage.input_tokens of zeroed pre-P0 rows, so downstream readers (magpie and
+// anything else reading ~/.qoder raw) see recovered tokens without adapting.
+// The parser must keep labelling such rows "estimated" — the numbers arrived
+// via estimation, not Qoder's authoritative reporting.
+const QODER_BACKFILL_USAGE_SOURCE = "ratio-estimate";
+
+const QODER_RATIO_PROMPT_DENOMINATORS = {
+  auto: 200000,
+  gfmodel: 200000,
+  // calibrated 2026-12-05 from efficient's first 17 P0 real rows — all 200000.
+  efficient: 200000,
+  // single-row calibration (2026-12-05T03:57:48Z: 24538 / 0.12269 = 200000) —
+  // confirmed on the first post-restart real row; re-check as more accumulate.
+  smodel: 200000,
+  // single-row calibration (2026-12-05T04:05:39Z: 27367 / 0.136835 = 200000).
+  // MiniMax-M4 advertises 1M context, but Qoder's ratio is computed against a
+  // 200000 window — never assume the advertised size.
+  mmodel_latest: 200000,
+  // single-row calibration (2026-12-05T04:13:25Z: 27263 / 0.136315 = 200000);
+  // no historical zeroed rows existed, so this only equips future estimates.
+  mmodel: 200000,
+};
+
+// Windows change over time, and the ratio is input / window: gfmodel doubled
+// its window around 2026-12-05 03:00Z (last 200000 row 12-04T19:04Z, first
+// 400000 row 12-05T03:03Z), so one constant would misestimate by 2× on one
+// side. Segmented aliases resolve per row timestamp; rows without one are
+// skipped by the parser (and the backfill tool), so the table fallback below
+// only guards non-segmented paths.
+const QODER_RATIO_DENOMINATOR_SEGMENTS = {
+  gfmodel: [
+    { until: "2026-12-05T03:00:00.000Z", denominator: 200000 },
+    { denominator: 400000 },
+  ],
+};
+
+function qoderRatioDenominator(model, timestampMs) {
+  const segments = QODER_RATIO_DENOMINATOR_SEGMENTS[model];
+  if (segments && typeof timestampMs === "number" && Number.isFinite(timestampMs)) {
+    for (const segment of segments) {
+      if (segment.until === undefined || timestampMs < Date.parse(segment.until)) {
+        return segment.denominator;
+      }
+    }
+  }
+  return QODER_RATIO_PROMPT_DENOMINATORS[model];
+}
+
+function estimateQoderTokensFromRatio(usage, model, timestampMs) {
+  const denominator = qoderRatioDenominator(model, timestampMs);
+  if (!denominator) return null;
+  const ratio = usage?.context_usage_ratio;
+  if (typeof ratio !== "number" || !Number.isFinite(ratio) || ratio <= 0) return null;
+  const prompt = Math.round(ratio * denominator);
+  if (prompt <= 0) return null;
+  return {
+    input_tokens: prompt,
+    cached_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    output_tokens: 0,
+    reasoning_output_tokens: 0,
+    total_tokens: prompt,
+    billable_total_tokens: prompt,
+    usage_precision: "estimated",
+  };
+}
+
+// Bucket precision is per-bucket, but one bucket can mix rows reported with
+// QODER_EXPOSE_TOKEN_USAGE on and rows estimated from context_usage_ratio (a
+// session that straddled the switch). Last-writer-wins would label real tokens
+// as estimated, so fold conflicting contributions into "mixed" — same rule as
+// session-analytics.js. Real rows pass precision undefined.
+//
+// Call BEFORE addTotals: the "no stored precision" branch reads the bucket's
+// current tokens to decide whether they are real. A token-bearing bucket
+// without a stored precision can only have been fed by real rows — estimated
+// contributions either were never booked (pre-P0 parser) or always carried the
+// "estimated" label in with them — so the first estimated contribution landing
+// there is mixed, not a wholesale relabel of real tokens. `addedTokens` is the
+// incoming row's own total: a token-carrying real row joining an "estimated"
+// bucket also flips it to mixed, while zero-token activity-only rows change
+// nothing.
+function mergeQoderBucketPrecision(bucket, precision, addedTokens = 0) {
+  const current = bucket.usage_precision;
+  if (precision === undefined) {
+    if (current === "estimated" && addedTokens > 0) bucket.usage_precision = "mixed";
+    return;
+  }
+  if (current === undefined) {
+    bucket.usage_precision = (bucket.totals?.total_tokens || 0) > 0 ? "mixed" : precision;
+    return;
+  }
+  if (current !== precision) bucket.usage_precision = "mixed";
+}
+
 // Subagent transcripts are internal turns of the same conversation, so they
 // must not add to conversation activity — same rule the Claude branch enforces
 // with isMainSession (#307) and Claude Science encodes with `isRoot ? 1 : 0`.
@@ -7499,6 +7607,15 @@ async function parseQoderNewIncremental({
       const messageKey = qoderNewMessageKey(record, filePath, lineIdx);
       if (!messageKey) continue;
       const model = resolveQoderRuntimeModel(record, runtimeModels, qoderNewModelFromRecord(record));
+      // Zeroed pre-P0 rows (all token fields 0, ratio live) get the prompt-side
+      // estimate here. The snapshot diff below re-books their existing cursor
+      // entries (subtract old zero totals, add the estimate), so history
+      // buckets heal on the next sync without a cursor reset or double count.
+      const ratioEstimate = base ? null : estimateQoderTokensFromRatio(usage, model, timestampMs);
+      // A raw-backfilled row reaches the base path (its input_tokens is now
+      // non-zero); the marker keeps its totals labelled estimated so the
+      // precision merge and the queued precision label stay honest.
+      const backfillEstimated = usage.usage_source === QODER_BACKFILL_USAGE_SOURCE;
       const totals = base ? {
         input_tokens: base.input_tokens,
         cached_input_tokens: base.cached_input_tokens,
@@ -7508,17 +7625,18 @@ async function parseQoderNewIncremental({
         total_tokens: base.total_tokens,
         billable_total_tokens: base.billable_total_tokens,
         total_cost_usd: 0,
-        usage_precision: base.usage_precision || undefined,
+        usage_precision: backfillEstimated ? "estimated" : base.usage_precision || undefined,
         conversation_count: isMainSession ? 1 : 0,
       } : {
-        input_tokens: 0,
+        input_tokens: ratioEstimate?.input_tokens || 0,
         cached_input_tokens: 0,
         cache_creation_input_tokens: 0,
         output_tokens: 0,
         reasoning_output_tokens: 0,
-        total_tokens: 0,
-        billable_total_tokens: 0,
+        total_tokens: ratioEstimate?.total_tokens || 0,
+        billable_total_tokens: ratioEstimate?.billable_total_tokens || 0,
         total_cost_usd: 0,
+        usage_precision: ratioEstimate ? "estimated" : undefined,
         conversation_count: isMainSession ? 1 : 0,
       };
       let projectKey = null;
@@ -7582,7 +7700,33 @@ async function parseQoderNewIncremental({
       && prev.model === cur.model
       && (prev.projectKey || null) === (cur.projectKey || null)
       && (prev.totals?.total_cost_usd || 0) === (cur.totals.total_cost_usd || 0);
-    if (unchanged) continue;
+    if (unchanged) {
+      // Precision self-heal: usage_precision lives on the bucket, but the diff
+      // above only fires on numeric changes, so rows whose totals never moved
+      // never re-merge their precision — a bucket labeled before the merge
+      // rules were corrected (or before precision was tracked at all) would
+      // keep the wrong label forever. Re-merge unchanged rows into their
+      // EXISTING bucket (peek, never create: a missing bucket means the hour
+      // was repaired away and must not be republished as an all-zero row) and
+      // re-emit only when the label actually moves.
+      const hourlyKey = bucketKey(sourceKey, prev.model, prev.bucketStart);
+      const bucket = hourlyState.buckets[hourlyKey];
+      if (bucket && typeof bucket === "object" && bucket.totals) {
+        const before = bucket.usage_precision;
+        mergeQoderBucketPrecision(bucket, cur.totals.usage_precision, cur.totals.total_tokens || 0);
+        if (bucket.usage_precision !== before) touchedBuckets.add(hourlyKey);
+      }
+      if (projectEnabled && prev.projectKey) {
+        const projectHourlyKey = projectBucketKey(prev.projectKey, sourceKey, prev.bucketStart);
+        const projectBucket = projectState.buckets[projectHourlyKey];
+        if (projectBucket && typeof projectBucket === "object" && projectBucket.totals) {
+          const before = projectBucket.usage_precision;
+          mergeQoderBucketPrecision(projectBucket, cur.totals.usage_precision, cur.totals.total_tokens || 0);
+          if (projectBucket.usage_precision !== before) projectTouchedBuckets.add(projectHourlyKey);
+        }
+      }
+      continue;
+    }
     if (prev.totals && prev.bucketStart && prev.model && qoderRowCountsAsUsage(prev.totals)) {
       const oldBucket = getHourlyBucket(hourlyState, sourceKey, prev.model, prev.bucketStart);
       subtractTotals(oldBucket.totals, prev.totals);
@@ -7596,13 +7740,13 @@ async function parseQoderNewIncremental({
     if (cur) {
       if (qoderRowCountsAsUsage(cur.totals)) {
         const bucket = getHourlyBucket(hourlyState, sourceKey, cur.model, cur.bucketStart);
+        mergeQoderBucketPrecision(bucket, cur.totals.usage_precision, cur.totals.total_tokens || 0);
         addTotals(bucket.totals, cur.totals);
-        if (cur.totals.usage_precision) bucket.usage_precision = cur.totals.usage_precision;
         touchedBuckets.add(bucketKey(sourceKey, cur.model, cur.bucketStart));
         if (projectEnabled && cur.projectKey) {
           const projectBucket = getProjectBucket(projectState, cur.projectKey, sourceKey, cur.bucketStart, cur.projectRef);
+          mergeQoderBucketPrecision(projectBucket, cur.totals.usage_precision, cur.totals.total_tokens || 0);
           addTotals(projectBucket.totals, cur.totals);
-          if (cur.totals.usage_precision) projectBucket.usage_precision = cur.totals.usage_precision;
           projectTouchedBuckets.add(projectBucketKey(cur.projectKey, sourceKey, cur.bucketStart));
         }
       }
@@ -7627,13 +7771,13 @@ async function parseQoderNewIncremental({
     if (qoderState.messages[key]) continue;
     if (qoderRowCountsAsUsage(cur.totals)) {
       const bucket = getHourlyBucket(hourlyState, sourceKey, cur.model, cur.bucketStart);
+      mergeQoderBucketPrecision(bucket, cur.totals.usage_precision, cur.totals.total_tokens || 0);
       addTotals(bucket.totals, cur.totals);
-      if (cur.totals.usage_precision) bucket.usage_precision = cur.totals.usage_precision;
       touchedBuckets.add(bucketKey(sourceKey, cur.model, cur.bucketStart));
       if (projectEnabled && cur.projectKey) {
         const projectBucket = getProjectBucket(projectState, cur.projectKey, sourceKey, cur.bucketStart, cur.projectRef);
+        mergeQoderBucketPrecision(projectBucket, cur.totals.usage_precision, cur.totals.total_tokens || 0);
         addTotals(projectBucket.totals, cur.totals);
-        if (cur.totals.usage_precision) projectBucket.usage_precision = cur.totals.usage_precision;
         projectTouchedBuckets.add(projectBucketKey(cur.projectKey, sourceKey, cur.bucketStart));
       }
     }
@@ -27258,6 +27402,9 @@ module.exports = {
   resolveQoderCnProjectsDir,
   listQoderNewSessionFiles,
   parseQoderNewIncremental,
+  QODER_BACKFILL_USAGE_SOURCE,
+  QODER_RATIO_PROMPT_DENOMINATORS,
+  qoderRatioDenominator,
   resolveKiroBasePath,
   resolveKiroDbPath,
   resolveKiroJsonlPath,

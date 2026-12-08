@@ -11,6 +11,8 @@ const {
   resolveQoderProjectsDir,
   resolveQoderCnProjectsDir,
   listQoderNewSessionFiles,
+  bucketKey,
+  totalsKey,
 } = require("../src/lib/rollout");
 
 function tempDir() {
@@ -211,6 +213,309 @@ test("parseQoderNewIncremental counts credit-only usage as conversation without 
   assert.equal(row.output_tokens, 0);
   assert.equal(row.conversation_count, 1);
   assert.equal(row.usage_precision, undefined);
+});
+
+test("parseQoderNewIncremental reconstructs zeroed pre-P0 prompt tokens from context_usage_ratio", async (t) => {
+  const tmp = tempDir();
+  const { dir, queuePath } = tempQueue();
+  t.after(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const sessionFile = path.join(tmp, "sess.jsonl");
+  // Qoder 0.6.x with QODER_EXPOSE_TOKEN_USAGE unset: every token field zero,
+  // ratio live. auto / efficient / smodel have calibrated denominators
+  // (200000); qfmodel does not, so it must keep zero tokens — denominators
+  // differ per alias and must never be guessed across aliases (qfmodel /
+  // qmodel_38max sit at 600000, nothing here confirms it).
+  const mk = (model, ratio) => ({
+    type: "assistant",
+    timestamp: "2026-08-30T11:00:00.000Z",
+    uuid: `u-${model}`,
+    sessionId: "sess-1",
+    cwd: "/tmp/proj",
+    message: {
+      id: `m-${model}`,
+      role: "assistant",
+      model,
+      content: [{ type: "tool_use", name: "Read" }],
+      usage: {
+        input_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+        output_tokens: 0,
+        credits: 0.25,
+        billable: true,
+        context_usage_ratio: ratio,
+      },
+    },
+  });
+  writeJsonl(sessionFile, [mk("auto", 0.56124), mk("qfmodel", 0.5)]);
+  const cursors = {};
+  const first = await parseQoderNewIncremental({
+    sessionFiles: [sessionFile],
+    cursors,
+    queuePath,
+    sourceKey: "qoder",
+    cursorKey: "qoderNew",
+  });
+  assert.equal(first.messagesProcessed, 2);
+  const firstRows = queueRows(queuePath).filter((r) => r.source === "qoder");
+  const autoRow = firstRows.find((r) => r.model === "auto");
+  // round(0.56124 × 200000) — the same value the P0-enabled app later reported
+  // for the equivalent real row (docs/qoder-token-estimation-options.md).
+  assert.equal(autoRow.total_tokens, 112248);
+  assert.equal(autoRow.input_tokens, 112248);
+  assert.equal(autoRow.output_tokens, 0);
+  assert.equal(autoRow.conversation_count, 1);
+  assert.equal(autoRow.usage_precision, "estimated");
+  const qfmodelRow = firstRows.find((r) => r.model === "qfmodel");
+  assert.equal(qfmodelRow.total_tokens, 0);
+  assert.equal(qfmodelRow.conversation_count, 1);
+  assert.equal(qfmodelRow.usage_precision, undefined);
+  // Ratio moves (app appended a later turn): the stale 112248 estimate is
+  // subtracted before the corrected 124017 is added — same subtract-on-change
+  // invariant as real tokens, so the bucket reads exactly 124017.
+  writeJsonl(sessionFile, [mk("auto", 0.620085), mk("qfmodel", 0.5)]);
+  const second = await parseQoderNewIncremental({
+    sessionFiles: [sessionFile],
+    cursors,
+    queuePath,
+    sourceKey: "qoder",
+    cursorKey: "qoderNew",
+  });
+  assert.ok(second.eventsAggregated >= 1);
+  assert.ok(second.bucketsQueued >= 1);
+  const latest = queueRows(queuePath).filter((r) => r.source === "qoder" && r.model === "auto").at(-1);
+  assert.equal(latest.total_tokens, 124017);
+  assert.equal(latest.input_tokens, 124017);
+  assert.equal(latest.usage_precision, "estimated");
+});
+
+test("parseQoderNewIncremental self-heals an estimated label on buckets that also hold real rows", async (t) => {
+  const tmp = tempDir();
+  const { dir, queuePath } = tempQueue();
+  t.after(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const sessionFile = path.join(tmp, "sess.jsonl");
+  const mk = (uuid, usage) => ({
+    type: "assistant",
+    timestamp: "2026-08-30T11:05:00.000Z",
+    uuid,
+    sessionId: "sess-heal",
+    cwd: "/tmp/proj",
+    message: {
+      id: uuid,
+      role: "assistant",
+      model: "auto",
+      content: [{ type: "tool_use", name: "Read" }],
+      usage,
+    },
+  });
+  const realUsage = {
+    input_tokens: 4000,
+    cache_read_input_tokens: 12000,
+    cache_creation_input_tokens: 0,
+    output_tokens: 300,
+    credits: 1,
+    billable: true,
+    context_usage_ratio: 0.08,
+  };
+  const zeroedUsage = {
+    input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 0,
+    output_tokens: 0,
+    credits: 0.25,
+    billable: true,
+    context_usage_ratio: 0.56124,
+  };
+  writeJsonl(sessionFile, [mk("real", realUsage), mk("zeroed", zeroedUsage)]);
+  const cursors = {};
+  const first = await parseQoderNewIncremental({
+    sessionFiles: [sessionFile],
+    cursors,
+    queuePath,
+    sourceKey: "qoder",
+    cursorKey: "qoderNew",
+  });
+  const firstRow = queueRows(queuePath).find((r) => r.source === "qoder" && r.model === "auto");
+  // Real rows are precision-neutral, estimated rows carry "estimated": a bucket
+  // holding both is mixed on the first booking (real first or estimated first).
+  assert.equal(firstRow.usage_precision, "mixed");
+  assert.equal(firstRow.total_tokens, 16300 + 112248);
+
+  // Simulate the pre-fix ledger: numerically identical cursor entries, but the
+  // bucket label was written as "estimated" (the old merge let the estimated
+  // contribution relabel a token-bearing bucket). The next parse must heal the
+  // label purely from unchanged rows — no numeric change, no double count.
+  const key = bucketKey("qoder", "auto", "2026-08-30T11:00:00.000Z");
+  const bucket = cursors.hourly.buckets[key];
+  assert.ok(bucket, "expected the auto bucket to exist in the hourly cursor");
+  assert.equal(bucket.usage_precision, "mixed");
+  bucket.usage_precision = "estimated";
+  bucket.queuedKey = `${totalsKey(bucket.totals)}|estimated`;
+
+  const healed = await parseQoderNewIncremental({
+    sessionFiles: [sessionFile],
+    cursors,
+    queuePath,
+    sourceKey: "qoder",
+    cursorKey: "qoderNew",
+  });
+  assert.equal(healed.eventsAggregated, 0, "heal must not re-book any numeric totals");
+  assert.ok(healed.bucketsQueued >= 1, "healed bucket must be re-emitted with the corrected label");
+  assert.equal(cursors.hourly.buckets[key].usage_precision, "mixed");
+  const healedRow = queueRows(queuePath).filter((r) => r.source === "qoder" && r.model === "auto").at(-1);
+  assert.equal(healedRow.usage_precision, "mixed");
+  assert.equal(healedRow.total_tokens, firstRow.total_tokens);
+
+  // The heal is one-shot: a stable ledger emits nothing further.
+  const before = queueRows(queuePath).length;
+  const stable = await parseQoderNewIncremental({
+    sessionFiles: [sessionFile],
+    cursors,
+    queuePath,
+    sourceKey: "qoder",
+    cursorKey: "qoderNew",
+  });
+  assert.equal(stable.bucketsQueued, 0);
+  assert.equal(queueRows(queuePath).length, before);
+});
+
+test("a raw-backfilled row (input_tokens + usage_source marker) counts as estimated, not real", async (t) => {
+  const tmp = tempDir();
+  const { dir, queuePath } = tempQueue();
+  t.after(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const sessionFile = path.join(tmp, "sess.jsonl");
+  const mk = (uuid, usage) => ({
+    type: "assistant",
+    timestamp: "2026-08-30T11:05:00.000Z",
+    uuid,
+    sessionId: "sess-backfill",
+    cwd: "/tmp/proj",
+    message: {
+      id: uuid,
+      role: "assistant",
+      model: "auto",
+      content: [{ type: "tool_use", name: "Read" }],
+      usage,
+    },
+  });
+  // Exactly what scripts/backfill-qoder-usage.cjs writes: the estimate moved
+  // into input_tokens, provenance recorded as usage_source. The zeroed row is
+  // a not-yet-backfilled sibling handled by the parse-time estimator.
+  const backfilledUsage = {
+    input_tokens: 56124,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 0,
+    output_tokens: 0,
+    credits: 0.25,
+    billable: true,
+    context_usage_ratio: 0.28062,
+    usage_source: "ratio-estimate",
+  };
+  const zeroedUsage = {
+    input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    cache_read_input_tokens: 0,
+    output_tokens: 0,
+    credits: 0.25,
+    billable: true,
+    context_usage_ratio: 0.56124,
+  };
+  writeJsonl(sessionFile, [mk("u1", backfilledUsage), mk("u2", zeroedUsage)]);
+  const cursors = {};
+  const first = await parseQoderNewIncremental({
+    sessionFiles: [sessionFile],
+    cursors,
+    queuePath,
+    sourceKey: "qoder",
+    cursorKey: "qoderNew",
+  });
+  assert.equal(first.messagesProcessed, 2);
+  const row = queueRows(queuePath).find((r) => r.source === "qoder" && r.model === "auto");
+  // round(0.28062 × 200000) via the base (real-token) path, plus the zeroed
+  // sibling's round(0.56124 × 200000) via the estimator — identical shape.
+  assert.equal(row.total_tokens, 56124 + 112248);
+  assert.equal(row.input_tokens, 56124 + 112248);
+  assert.equal(row.usage_precision, "estimated");
+  const key = bucketKey("qoder", "auto", "2026-08-30T11:00:00.000Z");
+  assert.equal(cursors.hourly.buckets[key].usage_precision, "estimated",
+    "backfilled rows must not flip an all-estimated bucket to mixed");
+
+  // Stable ledger: the marker row's numbers match the estimator's, so the
+  // raw backfill migrates nothing and re-emits nothing.
+  const before = queueRows(queuePath).length;
+  const second = await parseQoderNewIncremental({
+    sessionFiles: [sessionFile],
+    cursors,
+    queuePath,
+    sourceKey: "qoder",
+    cursorKey: "qoderNew",
+  });
+  assert.equal(second.bucketsQueued, 0);
+  assert.equal(queueRows(queuePath).length, before);
+});
+
+test("gfmodel's denominator is time-segmented: 200000 before the window doubled, 400000 after", async (t) => {
+  const tmp = tempDir();
+  const { dir, queuePath } = tempQueue();
+  t.after(() => {
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const sessionFile = path.join(tmp, "sess.jsonl");
+  const mk = (uuid, timestamp, ratio) => ({
+    type: "assistant",
+    timestamp,
+    uuid,
+    sessionId: "sess-era",
+    cwd: "/tmp/proj",
+    message: {
+      id: uuid,
+      role: "assistant",
+      model: "gfmodel",
+      content: [{ type: "tool_use", name: "Read" }],
+      usage: {
+        input_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0,
+        output_tokens: 0,
+        credits: 0.25,
+        billable: true,
+        context_usage_ratio: ratio,
+      },
+    },
+  });
+  // Last-era row (12-04, ratio 0.5 × 200000 = 100000) and a post-doubling row
+  // (12-05 04:00Z, ratio 0.5 × 400000 = 200000) — different hours, both from
+  // zeroed pre-P0-shaped rows.
+  writeJsonl(sessionFile, [
+    mk("u-old", "2026-12-04T19:00:00.000Z", 0.5),
+    mk("u-new", "2026-12-05T04:00:00.000Z", 0.5),
+  ]);
+  const cursors = {};
+  const first = await parseQoderNewIncremental({
+    sessionFiles: [sessionFile],
+    cursors,
+    queuePath,
+    sourceKey: "qoder",
+    cursorKey: "qoderNew",
+  });
+  assert.equal(first.messagesProcessed, 2);
+  const rows = queueRows(queuePath).filter((r) => r.source === "qoder" && r.model === "gfmodel");
+  const oldRow = rows.find((r) => r.hour_start === "2026-12-04T19:00:00.000Z");
+  const newRow = rows.find((r) => r.hour_start === "2026-12-05T04:00:00.000Z");
+  assert.equal(oldRow.total_tokens, 100000);
+  assert.equal(oldRow.usage_precision, "estimated");
+  assert.equal(newRow.total_tokens, 200000);
+  assert.equal(newRow.usage_precision, "estimated");
 });
 
 test("parseQoderNewIncremental migrates legacy jsonl: cursor keys without double count", async (t) => {

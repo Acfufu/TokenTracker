@@ -1,4 +1,5 @@
 import { toFiniteNumber } from "./format";
+import { qoderModelDisplayName } from "./qoder-model-names";
 
 type AnyRecord = Record<string, any>;
 
@@ -16,8 +17,11 @@ function resolveModelId(model: any) {
 }
 
 function resolveModelName(model: any, fallback: any) {
-  if (model?.model) return String(model.model);
-  return fallback;
+  const raw = model?.model != null ? String(model.model) : null;
+  if (!raw) return fallback;
+  // Qoder's opaque aliases (smodel → "Sonus", …) read as labels; everything
+  // else passes through. model_id keeps the raw bucket key for filtering.
+  return qoderModelDisplayName(raw) || raw;
 }
 
 function buildBareModelNameIndex(models: any[]) {

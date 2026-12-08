@@ -12,6 +12,7 @@ import { cn } from "../lib/cn";
 import { getSessions } from "../lib/sessions-api";
 import { formatDuration, formatWhen } from "../lib/session-format";
 import { formatCompactNumber, formatUsdCurrency } from "../lib/format";
+import { qoderModelDisplayName } from "../lib/qoder-model-names";
 import { useCurrency } from "../hooks/useCurrency";
 import { useLocale } from "../hooks/useLocale";
 import { isLocalDashboardHost } from "../lib/host-mode";
@@ -373,8 +374,11 @@ function ThreadModelUsage({ sessions, selectedModel, onSelect }) {
     for (const session of sessions) {
       for (const usage of sessionModels(session)) {
         const model = usage.model || copy("sessions.model.unknown");
+        // Filter key stays the raw model id; only the button label maps
+        // Qoder's opaque aliases (smodel → "Sonus") to display names.
+        const label = qoderModelDisplayName(model) || model;
         const tokens = Number(usage.total_tokens || 0);
-        const current = byModel.get(model) || { model, count: 0, tokens: 0 };
+        const current = byModel.get(model) || { model, label, count: 0, tokens: 0 };
         current.count += 1;
         current.tokens += tokens;
         total += tokens;
@@ -422,7 +426,7 @@ function ThreadModelUsage({ sessions, selectedModel, onSelect }) {
             className={buttonClass(selectedModel === group.model)}
           >
             {copy("sessions.thread.model_item", {
-              model: group.model,
+              model: group.label,
               count: group.count,
               tokens: formatCompactNumber(group.tokens),
             })}
