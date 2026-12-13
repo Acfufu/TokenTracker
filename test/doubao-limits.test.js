@@ -13,6 +13,9 @@ const {
   DOUBAO_QUOTA_SUMMARY_URL,
   DOUBAO_USAGE_DETAIL_URL,
   doubaoRequestHeaders,
+  doubaoAmountOrNull,
+  doubaoCreditsWindow,
+  doubaoIncentiveRows,
   normalizeDoubaoWindowGroup,
   normalizeDoubaoWindowGroups,
   normalizeDoubaoLimits,
@@ -616,6 +619,232 @@ test("readDoubaoLimitsCache honors reset-based and unknown-reset TTLs", () => {
     );
     assert.ok(readDoubaoLimitsCache({ home, nowMs: nowMs + 11 * 60 * 60 * 1000 }));
     assert.equal(readDoubaoLimitsCache({ home, nowMs: nowMs + 13 * 60 * 60 * 1000 }), null);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// ── Free-account pooled credits (#1155 §2/§4) ──────────────────────────────
+// Fixtures are the verbatim field shapes captured live from Doubao 2.36.14 on
+// 2026-12-12 (free account, 5 incentive grants) plus the 2026-11-22 shape from
+// issue #1155 that carries the "<1" floor. Amounts arrive as thousands-separated
+// strings, not numbers.
+const LIVE_FREE_INCENTIVE_ROW = {
+  used_amount: "0",
+  total_amount: "1,300",
+  used_percent: 0,
+  less_than_one_percent: false,
+  start_time: 0,
+  end_time: 1797926456801,
+  window_type: 3,
+  item_type: 0,
+};
+
+const LIVE_FREE_GRANTS = [
+  { display: { title: "活动赠送额度" }, total_amount: "200", used_amount: "0", total_used_percent: 0, total_less_than_one_percent: false, entitlement_id: 0, is_resettable: false },
+  { display: { title: "活动赠送额度" }, total_amount: "200", used_amount: "0", total_used_percent: 0, total_less_than_one_percent: false, entitlement_id: 0, is_resettable: false },
+  { display: { title: "每日签到赠送" }, total_amount: "200", used_amount: "0", total_used_percent: 0, total_less_than_one_percent: false, entitlement_id: 0, is_resettable: false },
+  { display: { title: "每日签到赠送" }, total_amount: "200", used_amount: "0", total_used_percent: 0, total_less_than_one_percent: false, entitlement_id: 0, is_resettable: false },
+  { display: { title: "活动赠送额度" }, total_amount: "500", used_amount: "0", total_used_percent: 0, total_less_than_one_percent: false, entitlement_id: 0, is_resettable: false },
+];
+
+function liveFreeSummary(overrides = {}) {
+  return {
+    current_subscription: { display: { product_name: "个人订阅", short_name: "免费体验" } },
+    window_limit_section: {},
+    incentive_quota_section: {
+      entitlement_count: 5,
+      usage_exhausted: false,
+      window_limit_groups: [
+        {
+          feature_group: "doubao_activity_reward_quota",
+          feature_group_name: "活动赠送额度",
+          window_limits: [LIVE_FREE_INCENTIVE_ROW],
+        },
+      ],
+    },
+    quota_blance_usage: [{ category: 3, title: "赠送", total_amount: "1,300", used_amount: "0", used_percent: 0 }],
+    quota_remaining_amount: "1,300",
+    member_info: { hasActiveSubscription: false, usr_type: 1 },
+    ...overrides,
+  };
+}
+
+test("doubaoAmountOrNull reads thousands-separated strings and the <1 floor", () => {
+  assert.equal(doubaoAmountOrNull("1,300"), 1300);
+  assert.equal(doubaoAmountOrNull("2,200"), 2200);
+  assert.equal(doubaoAmountOrNull("1300"), 1300);
+  assert.equal(doubaoAmountOrNull("0"), 0);
+  assert.equal(doubaoAmountOrNull("<1"), 1);
+  assert.equal(doubaoAmountOrNull(" 1,300 "), 1300);
+  assert.equal(doubaoAmountOrNull(1300), 1300);
+  assert.equal(doubaoAmountOrNull(null), null);
+  assert.equal(doubaoAmountOrNull(""), null);
+  assert.equal(doubaoAmountOrNull("—"), null);
+  // The falsification control: a bare Number() is what silently dropped these.
+  assert.ok(Number.isNaN(Number("1,300")));
+});
+
+test("doubaoIncentiveRows walks group → window_limits[]", () => {
+  assert.equal(doubaoIncentiveRows(liveFreeSummary()).length, 1);
+  assert.deepEqual(doubaoIncentiveRows(liveFreeSummary())[0], LIVE_FREE_INCENTIVE_ROW);
+  assert.deepEqual(doubaoIncentiveRows({}), []);
+  assert.deepEqual(doubaoIncentiveRows({ incentive_quota_section: { window_limit_groups: [] } }), []);
+  assert.deepEqual(doubaoIncentiveRows({ incentive_quota_section: { window_limit_groups: [null] } }), []);
+  // A group carrying its amounts directly (no window_limits[]) is still pooled.
+  assert.equal(doubaoIncentiveRows({ incentive_quota_section: { window_limit_groups: [{ used_amount: "5", total_amount: "10" }] } }).length, 1);
+});
+
+test("doubaoCreditsWindow pools the live free-account balance", () => {
+  const window = doubaoCreditsWindow(liveFreeSummary());
+  assert.ok(window);
+  assert.equal(window.used_credits, 0);
+  assert.equal(window.limit_credits, 1300);
+  assert.equal(window.remaining_credits, 1300);
+  assert.equal(window.used_percent, 0);
+});
+
+test("the pooled window satisfies Doubao's own Σ equalities (acceptance baseline)", () => {
+  const summary = liveFreeSummary();
+  const window = doubaoCreditsWindow(summary);
+  const grantTotal = LIVE_FREE_GRANTS.reduce((sum, grant) => sum + doubaoAmountOrNull(grant.total_amount), 0);
+  const grantUsed = LIVE_FREE_GRANTS.reduce((sum, grant) => sum + doubaoAmountOrNull(grant.used_amount), 0);
+  const balanceTotal = summary.quota_blance_usage.reduce((sum, row) => sum + doubaoAmountOrNull(row.total_amount), 0);
+  const remainingScalar = doubaoAmountOrNull(summary.quota_remaining_amount);
+  assert.equal(grantTotal, 1300);
+  assert.equal(grantUsed, 0);
+  // Σ per-grant == Σ per-group aggregate == the scalar Doubao's page prints.
+  assert.equal(window.limit_credits, grantTotal);
+  assert.equal(window.limit_credits, balanceTotal);
+  assert.equal(window.remaining_credits, remainingScalar);
+  assert.equal(window.limit_credits - window.used_credits, window.remaining_credits);
+});
+
+test("credits_window never reads the truncated quota_balance_overview.top_items", () => {
+  // top_items is a preview list (has_more: true, 3 of 5 rows = 600 of 1,300).
+  // Pooling from it would understate the balance by 54% while looking plausible.
+  const summary = liveFreeSummary({
+    quota_balance_overview: {
+      has_more: true,
+      total_remaining_amount: "1,300",
+      summaries: [{ category: 3, title: "赠送", remaining_amount: "1,300" }],
+      top_items: [
+        { display_name: "活动赠送额度", total_amount: "200", used_amount: "0" },
+        { display_name: "活动赠送额度", total_amount: "200", used_amount: "0" },
+        { display_name: "每日签到赠送", total_amount: "200", used_amount: "0" },
+      ],
+    },
+  });
+  const window = doubaoCreditsWindow(summary);
+  assert.equal(window.limit_credits, 1300);
+  assert.notEqual(window.limit_credits, 600);
+});
+
+test("pooled credits_window suppresses the reset that end_time would imply", () => {
+  const window = doubaoCreditsWindow(liveFreeSummary());
+  // Grant expiry is when the pool shrinks, not when it refills.
+  assert.equal(window.reset_at, null);
+  // Why the suppression is needed rather than plain reuse: the shared
+  // paid-window parser reads end_time as a reset field, so pointing credits at
+  // it would publish "resets 2026-12-22" for a pool that never refills.
+  const naive = normalizeDoubaoWindowGroup(LIVE_FREE_INCENTIVE_ROW);
+  assert.equal(naive.reset_at, "2026-12-22T08:00:56.801Z");
+  assert.equal(naive.limit_credits, 1300);
+});
+
+test("pooled window sums every group and keeps the <1 floor non-zero", () => {
+  const multi = liveFreeSummary({
+    incentive_quota_section: {
+      entitlement_count: 3,
+      window_limit_groups: [
+        { feature_group: "a", window_limits: [{ used_amount: "129", total_amount: "2,000" }] },
+        { feature_group: "b", window_limits: [{ used_amount: "10", total_amount: "200" }] },
+        { feature_group: "c", window_limits: [{ used_amount: "<1", total_amount: "2,200", less_than_one_percent: true }] },
+      ],
+    },
+  });
+  const window = doubaoCreditsWindow(multi);
+  assert.equal(window.limit_credits, 4400);
+  assert.equal(window.used_credits, 140);
+  assert.equal(window.remaining_credits, 4260);
+
+  const floored = doubaoCreditsWindow({
+    incentive_quota_section: {
+      window_limit_groups: [{ window_limits: [{ used_amount: "<1", total_amount: "2,200", less_than_one_percent: true }] }],
+    },
+  });
+  assert.equal(floored.used_credits, 1);
+  assert.equal(floored.remaining_credits, 2199);
+  // 1/2,200 is 0.05%: without the floor rule the bar reads as untouched.
+  assert.equal(floored.used_percent, 1);
+});
+
+test("an account with no grants pools to nothing at all", () => {
+  assert.equal(doubaoCreditsWindow({ incentive_quota_section: { window_limit_groups: [] } }), null);
+  assert.equal(doubaoCreditsWindow({ incentive_quota_section: null }), null);
+  assert.equal(doubaoCreditsWindow({}), null);
+  // A zero-sized or unbounded pool is not a quota row.
+  assert.equal(doubaoCreditsWindow({ incentive_quota_section: { window_limit_groups: [{ window_limits: [{ used_amount: "0", total_amount: "0" }] }] } }), null);
+  assert.equal(doubaoCreditsWindow({ incentive_quota_section: { window_limit_groups: [{ window_limits: [{ used_amount: "5" }] }] } }), null);
+  const limits = normalizeDoubaoLimits({ summaryData: liveFreeSummary({ incentive_quota_section: { window_limit_groups: [] } }), usageData: {} });
+  assert.equal(limits.credits_window, null);
+  assert.equal(limits.plan_label, null);
+});
+
+test("normalizeDoubaoLimits exposes credits_window without implying a plan label", () => {
+  const limits = normalizeDoubaoLimits({ summaryData: liveFreeSummary(), usageData: { window_limit_groups: [] } });
+  assert.equal(limits.primary_window, null);
+  assert.equal(limits.secondary_window, null);
+  assert.equal(limits.tertiary_window, null);
+  assert.equal(limits.credits_window.limit_credits, 1300);
+  // Free accounts report product_name "个人订阅" while holding only grants;
+  // surfacing that as a subscription label would claim a plan we cannot back up.
+  assert.equal(limits.plan_label, null);
+
+  const paid = normalizeDoubaoLimits({
+    summaryData: liveFreeSummary(),
+    usageData: { window_limit_groups: [{ window_type: "5h", used_percent: 20, used_amount: "20", total_amount: "100" }] },
+  });
+  assert.equal(paid.plan_label, "个人订阅");
+  assert.equal(paid.primary_window.limit_credits, 100);
+  assert.equal(paid.credits_window.limit_credits, 1300);
+});
+
+test("total_amount now yields a denominator on the shared paid path too", () => {
+  // Before total_amount was recognised, a group shaped like Doubao's own kept
+  // only its numerator and the panel had nothing to divide by.
+  const window = normalizeDoubaoWindowGroup({ used_amount: "12", total_amount: "2,000", end_time: 0 });
+  assert.equal(window.used_credits, 12);
+  assert.equal(window.limit_credits, 2000);
+  assert.ok(window.used_percent > 0.5 && window.used_percent < 0.7);
+  // Percent-only groups stay percent-only — no invented denominator.
+  const percentOnly = normalizeDoubaoWindowGroup({ used_percent: 5 });
+  assert.equal(percentOnly.used_percent, 5);
+  assert.equal(percentOnly.limit_credits, undefined);
+});
+
+test("a pool-only cache entry survives the write/read gate", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "tokentracker-doubao-pool-"));
+  const nowMs = Date.parse("2030-07-29T00:00:00.000Z");
+  try {
+    const limits = normalizeDoubaoLimits({ summaryData: liveFreeSummary(), usageData: { window_limit_groups: [] } });
+    writeDoubaoLimitsCache({ configured: true, error: null, ...limits }, { home, nowMs });
+    const cached = readDoubaoLimitsCache({ home, nowMs });
+    assert.ok(cached, "a free account's pooled balance must not be dropped by the window gate");
+    assert.equal(cached.credits_window.limit_credits, 1300);
+    assert.equal(cached.credits_window.reset_at, null);
+    assert.equal(cached.plan_label, null);
+    // No reset means the unknown-reset TTL governs it: 11h live, 13h dead.
+    assert.ok(readDoubaoLimitsCache({ home, nowMs: nowMs + 11 * 60 * 60 * 1000 }));
+    assert.equal(readDoubaoLimitsCache({ home, nowMs: nowMs + 13 * 60 * 60 * 1000 }), null);
+
+    const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), "tokentracker-doubao-nopool-"));
+    try {
+      writeDoubaoLimitsCache({ configured: true, error: null, plan_label: null, primary_window: null, secondary_window: null, tertiary_window: null, credits_window: null }, { home: emptyHome, nowMs });
+      assert.equal(readDoubaoLimitsCache({ home: emptyHome, nowMs }), null);
+    } finally {
+      fs.rmSync(emptyHome, { recursive: true, force: true });
+    }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

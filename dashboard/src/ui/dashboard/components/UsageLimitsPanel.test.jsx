@@ -174,6 +174,33 @@ describe("UsageLimitsPanel", () => {
     await waitFor(() => expect(screen.getByText(/40 \/ 100/)).toBeVisible());
   });
 
+  it("renders a free Doubao account as one pooled balance with no reset claim", async () => {
+    render(
+      <UsageLimitsPanel
+        order={["doubao"]}
+        doubao={{
+          configured: true,
+          plan_label: null,
+          credits_window: { used_percent: 4, used_credits: 52, limit_credits: 1300, remaining_credits: 1248, reset_at: null },
+        }}
+      />,
+    );
+    // Grants are not an observable subscription window, so the header stays
+    // bare and the only readable row is the pool itself.
+    const group = screen.getByRole("button", { name: /^Doubao/ });
+    expect([...group.querySelectorAll("[data-limit-label]")].map((el) => el.textContent))
+      .toEqual([copy("limits.label.doubao_credits")]);
+    expect(screen.getByText("4%")).toBeInTheDocument();
+    // Every grant expires on its own date, so the row must not advertise a
+    // countdown that would read as a refill.
+    expect(screen.queryByText(/^\d+[mhd]$/)).not.toBeInTheDocument();
+    fireEvent.keyDown(group, { key: "Enter" });
+    const detail = copy("limits.codex_credits.detail", {
+      used: formatAmount(52), limit: formatAmount(1300), remaining: formatAmount(1248),
+    });
+    await waitFor(() => expect(screen.getByText(detail)).toBeVisible());
+  });
+
   it("keeps Start grants collapsed inside the Pro row and expands them independently", () => {
     render(
       <UsageLimitsPanel

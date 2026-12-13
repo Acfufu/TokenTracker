@@ -5,7 +5,8 @@
 // against Doubao 2.33.5 / macOS 27.2 (issue #826):
 //
 //   POST /alice/commerce/sale/subscription/quota/summary/?aid=1044603 {"product_line":""}
-//     → current_subscription.display.product_name, window_limit_section
+//     → current_subscription.display.product_name, window_limit_section,
+//       incentive_quota_section.window_limit_groups[].window_limits[]
 //   POST /alice/commerce/sale/entitlement/usage_detail/?aid=1044603 {}
 //     → total_used_percent, window_limit_groups  (TokenTracker-shaped)
 //
@@ -13,8 +14,12 @@
 // (5-hour, 7-day, and per-plan-month — i18n keys
 // doubao_member_manage_quota_usage_{5h,7d,1m}_abs). There are no token fields
 // anywhere in the local stores or these responses, so this provider is
-// limits-only. Free accounts return empty window arrays: the section renders
-// nothing rather than a fake 0% bar (same treatment as Qoder's empty 0/0).
+// limits-only. Free accounts have no such windows: `window_limit_section` is
+// `{}` and `usage_detail` returns `window_limit_groups: []`. Their quota lives
+// in separately expiring incentive grants, which Doubao's own page pools into
+// one balance — mirrored here as `credits_window` (see doubaoCreditsWindow).
+// An account with no grants renders nothing rather than a fake 0% bar (same
+// treatment as Qoder's empty 0/0).
 //
 // The paid-account window schema has not been observed yet (free-account
 // recon only), so parsing is deliberately lenient: unrecognized shapes
@@ -52,8 +57,12 @@ const DOUBAO_WINDOW_KIND_FIELDS = [
   "limit_type", "limitType", "window_limit_type", "windowLimitType",
 ];
 const DOUBAO_USED_FIELDS = ["used_quota", "usedQuota", "used_value", "usedValue", "used", "used_amount", "used_credits"];
-const DOUBAO_TOTAL_FIELDS = ["total_quota", "totalQuota", "limit_value", "limitValue", "total", "limit_quota", "limitQuota", "limit", "total_credits"];
-const DOUBAO_REMAINING_FIELDS = ["remaining_quota", "remainingQuota", "remaining_value", "remainingValue", "remaining", "remaining_credits"];
+// `total_amount` / `remaining_amount` are the spellings Doubao's commerce
+// endpoints actually use (verified live, issue #1155); `used_amount` was already
+// listed, so without them a group parsed as numerator-only and lost its
+// denominator.
+const DOUBAO_TOTAL_FIELDS = ["total_quota", "totalQuota", "limit_value", "limitValue", "total", "limit_quota", "limitQuota", "limit", "total_credits", "total_amount", "totalAmount"];
+const DOUBAO_REMAINING_FIELDS = ["remaining_quota", "remainingQuota", "remaining_value", "remainingValue", "remaining", "remaining_credits", "remaining_amount", "remainingAmount"];
 const DOUBAO_PERCENT_FIELDS = ["used_percent", "usedPercent", "usage_percent", "usagePercent", "usage_percentage", "usagePercentage", "percent"];
 const DOUBAO_RESET_FIELDS = [
   "reset_at", "resetAt", "reset_time", "resetTime", "next_reset_at", "nextResetAt",
@@ -72,6 +81,20 @@ const DOUBAO_WINDOW_KINDS = [
 function finiteOrNull(value) {
   if (value === null || value === undefined || value === "") return null;
   const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+// Credit amounts arrive as localized strings with thousands separators
+// ("1,300"), so a bare Number() would drop the pooled window's denominator.
+// A non-zero amount below one full credit is floored to the literal "<1";
+// reading it as 1 keeps it non-zero, which is the whole point of that row.
+function doubaoAmountOrNull(value) {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  const text = String(value).trim();
+  if (!text) return null;
+  if (text === "<1" || text === "＜1") return 1;
+  const number = Number(text.replace(/,/g, ""));
   return Number.isFinite(number) ? number : null;
 }
 
@@ -136,9 +159,9 @@ function doubaoWindowSlot(group) {
 // degrade to null instead of an invented bar.
 function normalizeDoubaoWindowGroup(group) {
   if (!group || typeof group !== "object") return null;
-  const used = finiteOrNull(firstDefinedAcross(group, DOUBAO_USED_FIELDS));
-  const total = finiteOrNull(firstDefinedAcross(group, DOUBAO_TOTAL_FIELDS));
-  const remaining = finiteOrNull(firstDefinedAcross(group, DOUBAO_REMAINING_FIELDS));
+  const used = doubaoAmountOrNull(firstDefinedAcross(group, DOUBAO_USED_FIELDS));
+  const total = doubaoAmountOrNull(firstDefinedAcross(group, DOUBAO_TOTAL_FIELDS));
+  const remaining = doubaoAmountOrNull(firstDefinedAcross(group, DOUBAO_REMAINING_FIELDS));
   let percent = finiteOrNull(firstDefinedAcross(group, DOUBAO_PERCENT_FIELDS));
   if (percent !== null && percent > 0 && percent < 1) percent *= 100;
 
@@ -174,6 +197,63 @@ function normalizeDoubaoWindowGroups(groups) {
   return windows;
 }
 
+// Free accounts hold no subscription windows at all; their quota is a set of
+// separately expiring incentive grants that Doubao's own page pools into one
+// balance. The amounts sit on `window_limits[]` rows one level below the group,
+// which is deeper than the shared paid-window parser looks (its nested-field
+// list has `window_limit`, singular), so the rows are collected here.
+function doubaoIncentiveRows(summaryData) {
+  const groups = summaryData?.incentive_quota_section?.window_limit_groups;
+  if (!Array.isArray(groups)) return [];
+  const rows = [];
+  for (const group of groups) {
+    if (!group || typeof group !== "object") continue;
+    for (const row of Array.isArray(group.window_limits) ? group.window_limits : [group]) {
+      if (row && typeof row === "object") rows.push(row);
+    }
+  }
+  return rows;
+}
+
+function doubaoCreditsWindow(summaryData) {
+  let used = 0;
+  let total = 0;
+  let floored = false;
+  let unit = null;
+  for (const row of doubaoIncentiveRows(summaryData)) {
+    const rawUsed = firstDefinedIn(row, DOUBAO_USED_FIELDS);
+    const rowUsed = doubaoAmountOrNull(rawUsed);
+    const rowTotal = doubaoAmountOrNull(firstDefinedIn(row, DOUBAO_TOTAL_FIELDS));
+    // A grant without a bounded total is not a quota, and pooling it would turn
+    // an unmeasurable row into a fake denominator.
+    if (rowTotal === null || !(rowTotal > 0)) continue;
+    used += rowUsed || 0;
+    total += rowTotal;
+    if (String(rawUsed ?? "").trim() === "<1" || row.less_than_one_percent === true) floored = true;
+    if (!unit) {
+      const rowUnit = firstDefinedIn(row, DOUBAO_UNIT_FIELDS);
+      if (typeof rowUnit === "string" && rowUnit.trim()) unit = rowUnit.trim();
+    }
+  }
+  if (!(total > 0)) return null;
+  let usedPercent = (used / total) * 100;
+  // "<1" means "some but less than one credit", so the pooled bar must not read
+  // as an untouched window when every contribution was floored.
+  if (floored && usedPercent < 1) usedPercent = 1;
+  return {
+    used_percent: clampPercent(usedPercent),
+    // `end_time` on these rows is the soonest grant expiry, not a cycle reset —
+    // the pool shrinks when it passes instead of refilling. DOUBAO_RESET_FIELDS
+    // lists end_time, so reading these rows through the shared parser would
+    // publish a reset date that Doubao never promised.
+    reset_at: null,
+    used_credits: used,
+    limit_credits: total,
+    remaining_credits: Math.max(0, total - used),
+    unit,
+  };
+}
+
 function doubaoPlanLabelFromSummary(summaryData) {
   const display = summaryData?.current_subscription?.display;
   const name = firstDefinedIn(display, ["product_name", "productName"]);
@@ -189,10 +269,13 @@ function normalizeDoubaoLimits({ summaryData, usageData }) {
   }
   const hasWindows = Object.values(windows).some(Boolean);
   return {
-    // A plan label without any observable window reads as a subscription claim
-    // TokenTracker cannot back up — keep it null (free accounts report a
-    // product_name of "个人订阅" with no quota windows at all).
+    // A plan label without any observable subscription window reads as a claim
+    // TokenTracker cannot back up, and the pooled grant balance is not one:
+    // free accounts report a product_name of "个人订阅" while holding only
+    // expiring incentive grants. credits_window is deliberately left out of
+    // hasWindows so a free account still gets no plan label.
     plan_label: hasWindows ? doubaoPlanLabelFromSummary(summaryData) : null,
+    credits_window: doubaoCreditsWindow(summaryData),
     ...windows,
   };
 }
@@ -284,7 +367,10 @@ function readDoubaoLimitsCache({ home = os.homedir(), nowMs = Date.now(), finger
     const primaryWindow = doubaoCachedWindow(raw.primary_window, { cachedAtMs, nowMs });
     const secondaryWindow = doubaoCachedWindow(raw.secondary_window, { cachedAtMs, nowMs });
     const tertiaryWindow = doubaoCachedWindow(raw.tertiary_window, { cachedAtMs, nowMs });
-    if (!primaryWindow && !secondaryWindow && !tertiaryWindow) return null;
+    // Pooled grants carry no reset, so they fall through to the unknown-reset
+    // TTL here rather than surviving until a cycle boundary.
+    const creditsWindow = doubaoCachedWindow(raw.credits_window, { cachedAtMs, nowMs });
+    if (!primaryWindow && !secondaryWindow && !tertiaryWindow && !creditsWindow) return null;
     const hasUnexpiredDatedWindow = [primaryWindow, secondaryWindow, tertiaryWindow]
       .some((window) => Number.isFinite(Date.parse(window?.reset_at || "")));
     if (nowMs - cachedAtMs > DOUBAO_LIMITS_CACHE_MAX_AGE_MS && !hasUnexpiredDatedWindow) {
@@ -297,6 +383,7 @@ function readDoubaoLimitsCache({ home = os.homedir(), nowMs = Date.now(), finger
       primary_window: primaryWindow,
       secondary_window: secondaryWindow,
       ...(tertiaryWindow ? { tertiary_window: tertiaryWindow } : {}),
+      ...(creditsWindow ? { credits_window: creditsWindow } : {}),
       cached: true,
       stale: true,
       cached_at: raw.cached_at,
@@ -308,10 +395,11 @@ function readDoubaoLimitsCache({ home = os.homedir(), nowMs = Date.now(), finger
 }
 
 // Only successful reads with at least one observable window are cached —
-// cookie values never touch the disk, and a free account's empty windows must
-// not be resurrected as data.
+// cookie values never touch the disk, and an account with nothing observable
+// (no subscription windows and no grants) must not be resurrected as data.
 function writeDoubaoLimitsCache(limits, { home = os.homedir(), nowMs = Date.now(), fingerprint = null } = {}) {
-  if (!limits?.configured || limits.error || (!limits.primary_window && !limits.secondary_window && !limits.tertiary_window)) return;
+  if (!limits?.configured || limits.error
+    || (!limits.primary_window && !limits.secondary_window && !limits.tertiary_window && !limits.credits_window)) return;
   const cachePath = doubaoLimitsCachePath({ home });
   const payload = {
     doubao: {
@@ -319,6 +407,7 @@ function writeDoubaoLimitsCache(limits, { home = os.homedir(), nowMs = Date.now(
       primary_window: limits.primary_window || null,
       secondary_window: limits.secondary_window || null,
       ...(limits.tertiary_window ? { tertiary_window: limits.tertiary_window } : {}),
+      ...(limits.credits_window ? { credits_window: limits.credits_window } : {}),
       ...(fingerprint ? { cookie_fingerprint: fingerprint } : {}),
       cached_at: new Date(nowMs).toISOString(),
     },
@@ -421,6 +510,9 @@ module.exports = {
   DOUBAO_QUOTA_SUMMARY_URL,
   DOUBAO_USAGE_DETAIL_URL,
   doubaoLimitsCachePath,
+  doubaoAmountOrNull,
+  doubaoCreditsWindow,
+  doubaoIncentiveRows,
   doubaoRequestHeaders,
   normalizeDoubaoLimits,
   normalizeDoubaoWindowGroup,
